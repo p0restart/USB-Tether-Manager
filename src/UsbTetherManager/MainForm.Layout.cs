@@ -34,20 +34,22 @@ internal sealed partial class MainForm
     private readonly FluentBadge monitorBadge = new("每 5 秒监测", 8.2f, FontStyle.Regular);
     private readonly FluentBadge autoBadge = new("已暂停", 8.2f, FontStyle.Bold);
     private readonly Label autoStatus = FluentUi.Label("", FluentUi.Muted, 9f);
+    private readonly BufferedPanel headerLogo = new() { Size = new(32, 32), Margin = new(0, 2, 10, 0) };
     private readonly BufferedPanel heroMarker = new() { Size = new(50, 50), Margin = Padding.Empty, Anchor = AnchorStyles.Left };
     private FluentCard recoveryCard = null!;
     private Color heroFill = FluentUi.NeutralSoft;
     private Color heroStroke = FluentUi.Muted;
     private bool heroConnected;
+    private StatusIconKind currentIconKind = StatusIconKind.Idle;
 
     private void BuildLayout()
     {
         var scroll = new BufferedPanel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = FluentUi.Canvas };
-        var page = FluentUi.Rows(44, 10, 148, 10, 74, 10, 68, 10, 196, 10, 158);
+        var page = FluentUi.Rows(42, 8, 142, 8, 70, 8, 62, 8, 186, 8, 224);
         page.Dock = DockStyle.Top;
         page.AutoSize = true;
         page.AutoSizeMode = AutoSizeMode.GrowAndShrink;
-        page.Padding = new(22, 12, 22, 14);
+        page.Padding = new(18, 10, 18, 12);
         scroll.Controls.Add(page);
         Controls.Add(scroll);
 
@@ -71,20 +73,42 @@ internal sealed partial class MainForm
             WrapContents = false,
             Padding = new(0, 4, 0, 0)
         };
-        var logo = new BufferedPanel { Size = new(32, 32), Margin = new(0, 2, 10, 0) };
-        logo.Paint += (_, e) =>
+        headerLogo.Paint += (_, e) =>
         {
-            var scale = logo.DeviceDpi / 96f;
+            var scale = headerLogo.DeviceDpi / 96f;
             e.Graphics.Clear(FluentUi.Canvas);
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            FluentUi.Rounded(e.Graphics, new(.5f, .5f, logo.Width - 1.5f, logo.Height - 1.5f), 8 * scale, FluentUi.Accent, Color.Transparent);
-            var cx = logo.Width / 2f;
-            var cy = logo.Height / 2f;
+            var badgeColor = SystemInformation.HighContrast ? SystemColors.Highlight : FluentUi.StatusIconColor(currentIconKind);
+            FluentUi.Rounded(e.Graphics, new(.5f, .5f, headerLogo.Width - 1.5f, headerLogo.Height - 1.5f), 8 * scale, badgeColor, Color.Transparent);
+            var cx = headerLogo.Width / 2f;
+            var cy = headerLogo.Height / 2f;
             FluentUi.Rounded(e.Graphics, new(cx - 6 * scale, cy - 9.5f * scale, 12 * scale, 19 * scale),
                 2.5f * scale, Color.Transparent, Color.White, Math.Max(1.4f, 1.5f * scale));
-            using var pen = new Pen(Color.White, Math.Max(1.4f, 1.5f * scale)) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+            using var pen = new Pen(Color.White, Math.Max(1.4f, 1.5f * scale)) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round };
             e.Graphics.DrawLine(pen, cx - 2.4f * scale, cy + 5.8f * scale, cx + 2.4f * scale, cy + 5.8f * scale);
-            e.Graphics.DrawLine(pen, cx, cy - 5f * scale, cx, cy + 1f * scale);
+            if (currentIconKind == StatusIconKind.Healthy)
+            {
+                e.Graphics.DrawLines(pen, [
+                    new PointF(cx - 3.2f * scale, cy - 1.2f * scale),
+                    new PointF(cx - 0.6f * scale, cy + 1.5f * scale),
+                    new PointF(cx + 3.6f * scale, cy - 3.6f * scale)
+                ]);
+            }
+            else if (currentIconKind == StatusIconKind.Error)
+            {
+                e.Graphics.DrawLine(pen, cx - 2.6f * scale, cy - 3.6f * scale, cx + 2.6f * scale, cy + 1.6f * scale);
+                e.Graphics.DrawLine(pen, cx + 2.6f * scale, cy - 3.6f * scale, cx - 2.6f * scale, cy + 1.6f * scale);
+            }
+            else if (currentIconKind == StatusIconKind.Warning)
+            {
+                e.Graphics.DrawLine(pen, cx, cy - 4.2f * scale, cx, cy + 0.2f * scale);
+                using var dot = new SolidBrush(Color.White);
+                e.Graphics.FillEllipse(dot, cx - 1.2f * scale, cy + 1.8f * scale, 2.4f * scale, 2.4f * scale);
+            }
+            else if (currentIconKind == StatusIconKind.Working)
+            {
+                e.Graphics.DrawLine(pen, cx, cy - 5f * scale, cx, cy + 1f * scale);
+            }
         };
         var title = new Label
         {
@@ -97,7 +121,7 @@ internal sealed partial class MainForm
         };
         var version = new FluentBadge($"v{FluentUi.AppVersion}", 8.2f, FontStyle.Bold) { Margin = new(0, 8, 0, 0) };
         version.UpdateState($"v{FluentUi.AppVersion}", FluentUi.AccentSoft, FluentUi.Accent);
-        brand.Controls.Add(logo);
+        brand.Controls.Add(headerLogo);
         brand.Controls.Add(title);
         brand.Controls.Add(version);
         heading.Controls.Add(brand, 0, 0);
@@ -122,8 +146,8 @@ internal sealed partial class MainForm
 
     private Control BuildConnectionCard()
     {
-        var card = new FluentCard(new(18, 12, 18, 10));
-        var grid = FluentUi.Rows(78, 1, -1);
+        var card = new FluentCard(new(18, 10, 18, 9));
+        var grid = FluentUi.Rows(74, 1, -1);
 
         var top = TwoColumns(236);
         var identity = new BufferedTableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = 2, RowCount = 1 };
@@ -194,17 +218,17 @@ internal sealed partial class MainForm
         grid.Controls.Add(top, 0, 0);
         grid.Controls.Add(FluentUi.Divider(), 0, 1);
 
-        var bottom = TwoColumns(360);
+        var bottom = TwoColumns(380);
         var reason = Value("当前诊断", 9.2f, text: "正在读取 USB 连接");
         reason.ForeColor = FluentUi.Muted;
-        reason.Margin = new(0, 6, 16, 0);
+        reason.Margin = new(0, 5, 16, 0);
         bottom.Controls.Add(reason, 0, 0);
 
         var chooser = new BufferedTableLayoutPanel
         {
             Dock = DockStyle.Fill,
             Margin = Padding.Empty,
-            Padding = new(0, 7, 0, 0),
+            Padding = new(0, 5, 0, 0),
             ColumnCount = 2,
             RowCount = 1
         };
@@ -254,9 +278,9 @@ internal sealed partial class MainForm
 
     private Control BuildRecoveryCard()
     {
-        recoveryCard = new FluentCard(new(18, 8, 18, 8));
+        recoveryCard = new FluentCard(new(18, 7, 18, 7));
         var recoveryGrid = TwoColumns(60);
-        var recoveryText = FluentUi.Rows(28, -1);
+        var recoveryText = FluentUi.Rows(26, -1);
 
         var titleRow = new BufferedFlowLayoutPanel
         {
@@ -288,8 +312,8 @@ internal sealed partial class MainForm
 
     private Control BuildDetailsCard()
     {
-        var card = new FluentCard(new(18, 10, 18, 10));
-        var content = FluentUi.Rows(36, 1, 4, 108, 1, -1);
+        var card = new FluentCard(new(18, 8, 18, 8));
+        var content = FluentUi.Rows(34, 1, 3, 102, 1, -1);
 
         var header = TwoColumns(112);
         var titleRow = new BufferedFlowLayoutPanel
@@ -361,17 +385,17 @@ internal sealed partial class MainForm
 
     private Control BuildLogCard()
     {
-        var card = new FluentCard(new(18, 10, 18, 12));
-        var content = FluentUi.Rows(36, 6, -1);
+        var card = new FluentCard(new(18, 9, 18, 11));
+        var content = FluentUi.Rows(34, 6, -1);
 
-        var header = TwoColumns(248);
+        var header = TwoColumns(336);
         var titleRow = new BufferedFlowLayoutPanel
         {
             Dock = DockStyle.Fill,
             Margin = Padding.Empty,
             FlowDirection = FlowDirection.LeftToRight,
             WrapContents = false,
-            Padding = new(0, 5, 0, 0)
+            Padding = new(0, 4, 0, 0)
         };
         titleRow.Controls.Add(new Label
         {
@@ -383,9 +407,9 @@ internal sealed partial class MainForm
         });
         titleRow.Controls.Add(new Label
         {
-            Text = "实时状态与诊断记录",
+            Text = $"保留最近 {MaxUiLogLines} 条 · 本地 ≤ {log.MaxTotalKilobytes} KB · {log.RetentionDays} 天自动清理",
             ForeColor = FluentUi.SoftMuted,
-            Font = new Font("Microsoft YaHei UI", 8.5f),
+            Font = new Font("Microsoft YaHei UI", 8.4f),
             AutoSize = true,
             Margin = new(0, 3, 0, 0)
         });
@@ -397,29 +421,38 @@ internal sealed partial class MainForm
             Margin = Padding.Empty,
             FlowDirection = FlowDirection.RightToLeft,
             WrapContents = false,
-            Padding = new(0, 2, 0, 0)
+            Padding = new(0, 1, 0, 0)
         };
         var export = new FluentButton("导出诊断 ZIP", FluentButtonStyle.Text)
         {
-            Size = new(112, 30),
+            Size = new(110, 30),
             MinimumSize = new(96, 28),
             Font = new Font("Microsoft YaHei UI", 9f)
         };
         var history = new FluentButton("打开历史日志", FluentButtonStyle.Text)
         {
-            Size = new(112, 30),
+            Size = new(110, 30),
             MinimumSize = new(96, 28),
             Font = new Font("Microsoft YaHei UI", 9f),
-            Margin = new(0, 0, 6, 0)
+            Margin = new(0, 0, 4, 0)
+        };
+        var clear = new FluentButton("清空日志", FluentButtonStyle.Text)
+        {
+            Size = new(82, 30),
+            MinimumSize = new(74, 28),
+            Font = new Font("Microsoft YaHei UI", 9f),
+            Margin = new(0, 0, 4, 0)
         };
         export.Click += (_, _) => Export();
         history.Click += (_, _) => OpenLogFolder();
+        clear.Click += (_, _) => ClearLogs();
         links.Controls.Add(export);
         links.Controls.Add(history);
+        links.Controls.Add(clear);
         header.Controls.Add(links, 1, 0);
         content.Controls.Add(header, 0, 0);
 
-        var logBox = new FluentInsetBox(new(10, 8, 10, 8));
+        var logBox = new FluentInsetBox(new(10, 7, 10, 7));
         logView.Font = new Font("Microsoft YaHei UI", 8.8f);
         logView.BackColor = FluentUi.SubtleSurface;
         logView.ForeColor = FluentUi.Ink;

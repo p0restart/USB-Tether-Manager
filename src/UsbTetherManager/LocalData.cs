@@ -72,31 +72,68 @@ internal static class LocalData
     }
 }
 
-internal sealed class DiagnosticLog(string folder)
+internal sealed class DiagnosticLog
 {
-    private const int MaxFiles = 5;
-    private const int MaxBytes = 1024 * 1024;
+    public const int DefaultMaxFiles = 3;
+    public const int DefaultMaxBytes = 256 * 1024;
+    public const int DefaultMaxLinesPerFile = 1000;
+    public static readonly TimeSpan DefaultMaxAge = TimeSpan.FromDays(7);
+    public static readonly TimeSpan PruneInterval = TimeSpan.FromHours(1);
+
+    private readonly string folder;
+    private readonly int maxFiles;
+    private readonly int maxBytes;
+    private readonly int maxLinesPerFile;
+    private readonly TimeSpan maxAge;
     private readonly object gate = new();
+    private int currentLines = -1;
+    private DateTimeOffset lastPruneAt = DateTimeOffset.MinValue;
     public event Action<string>? Line;
 
-    public void Write(string message)
+    public DiagnosticLog(string folder, int maxFiles = DefaultMaxFiles, int maxBytes = DefaultMaxBytes,
+        int maxLinesPerFile = DefaultMaxLinesPerFile, TimeSpan? maxAge = null)
     {
-        var line = $"{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss zzz}  {message.Replace("\r", " ").Replace("\n", " ")}";
+        this.folder = folder;
+        this.maxFiles = Math.Max(1, maxFiles);
+        this.maxBytes = Math.Max(4 * 1024, maxBytes);
+        this.maxLinesPerFile = Math.Max(20, maxLinesPerFile);
+        this.maxAge = maxAge ?? DefaultMaxAge;
+        Prune();
+    }
+
+    public int MaxTotalKilobytes => maxFiles * maxBytes / 1024;
+    public int RetentionDays => Math.Max(1, (int)Math.Ceiling(maxAge.TotalDays));
+
+    public void Write(string message) => WriteAt(message, DateTimeOffset.Now);
+
+    internal void WriteAt(string message, DateTimeOffset now)
+    {
+        var line = $"{now:yyyy-MM-dd HH:mm:ss zzz}  {message.Replace("\r", " ").Replace("\n", " ")}";
         lock (gate)
         {
             try
             {
                 Directory.CreateDirectory(folder);
+                if (now - lastPruneAt >= PruneInterval)
+                    PruneLocked(now);
                 var current = FileFor(0);
-                if (File.Exists(current) && new FileInfo(current).Length >= MaxBytes)
+                if (File.Exists(current))
                 {
-                    for (var i = MaxFiles - 1; i > 0; i--)
+                    if (currentLines < 0)
+                        currentLines = CountLines(current);
+                    var info = new FileInfo(current);
+                    if (info.Length >= maxBytes || currentLines >= maxLinesPerFile)
                     {
-                        if (File.Exists(FileFor(i - 1)))
-                            File.Move(FileFor(i - 1), FileFor(i), true);
+                        RotateLocked();
+                        PruneLocked(now);
                     }
                 }
+                else
+                {
+                    currentLines = 0;
+                }
                 File.AppendAllText(current, line + Environment.NewLine);
+                currentLines++;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
@@ -106,18 +143,93 @@ internal sealed class DiagnosticLog(string folder)
         Line?.Invoke(line);
     }
 
+    public void Prune(DateTimeOffset? now = null)
+    {
+        lock (gate)
+        {
+            try { PruneLocked(now ?? DateTimeOffset.Now); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+    }
+
+    public void Clear()
+    {
+        lock (gate)
+        {
+            try
+            {
+                if (Directory.Exists(folder))
+                {
+                    foreach (var file in Directory.EnumerateFiles(folder, "diagnostic-*.log"))
+                        File.Delete(file);
+                }
+                currentLines = 0;
+                lastPruneAt = DateTimeOffset.Now;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+    }
+
+    private void RotateLocked()
+    {
+        for (var i = maxFiles - 1; i > 0; i--)
+        {
+            var previous = FileFor(i - 1);
+            if (File.Exists(previous))
+                File.Move(previous, FileFor(i), true);
+        }
+        if (maxFiles == 1 && File.Exists(FileFor(0)))
+            File.Delete(FileFor(0));
+        currentLines = 0;
+    }
+
+    private void PruneLocked(DateTimeOffset now)
+    {
+        lastPruneAt = now;
+        if (!Directory.Exists(folder))
+            return;
+        var cutoff = now.UtcDateTime - maxAge;
+        foreach (var file in Directory.EnumerateFiles(folder, "diagnostic-*.log"))
+        {
+            var name = Path.GetFileNameWithoutExtension(file);
+            var suffix = name["diagnostic-".Length..];
+            var expired = File.GetLastWriteTimeUtc(file) < cutoff;
+            var outOfRange = !int.TryParse(suffix, out var index) || index < 0 || index >= maxFiles;
+            if (outOfRange || expired)
+            {
+                try
+                {
+                    File.Delete(file);
+                    if (index == 0)
+                        currentLines = 0;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            }
+        }
+    }
+
+    private static int CountLines(string path)
+    {
+        var count = 0;
+        using var reader = new StreamReader(path);
+        while (reader.ReadLine() != null)
+            count++;
+        return count;
+    }
+
     private string FileFor(int number) => Path.Combine(folder, $"diagnostic-{number}.log");
 
     public void Export(string output)
     {
         lock (gate)
         {
+            PruneLocked(DateTimeOffset.Now);
             var temporary = output + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {
                 using (var zip = ZipFile.Open(temporary, ZipArchiveMode.Create))
                 {
-                    for (var i = 0; i < MaxFiles; i++)
+                    for (var i = 0; i < maxFiles; i++)
                     {
                         var file = FileFor(i);
                         if (File.Exists(file))

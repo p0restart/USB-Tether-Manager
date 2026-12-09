@@ -4,6 +4,8 @@ using System.Runtime.InteropServices;
 
 namespace UsbTetherManager;
 
+internal enum StatusIconKind { Idle, Working, Healthy, Warning, Error }
+
 internal static class FluentUi
 {
     public static string AppVersion
@@ -11,7 +13,7 @@ internal static class FluentUi
         get
         {
             var version = Assembly.GetExecutingAssembly().GetName().Version;
-            return version == null ? "0.3.0" : $"{version.Major}.{version.Minor}.{version.Build}";
+            return version == null ? "0.4.0" : $"{version.Major}.{version.Minor}.{version.Build}";
         }
     }
 
@@ -97,20 +99,63 @@ internal static class FluentUi
         }
     }
 
-    public static Icon CreateAppIcon()
+    public static Color StatusIconColor(StatusIconKind kind) => kind switch
     {
-        using var bitmap = new Bitmap(64, 64);
-        using (var g = Graphics.FromImage(bitmap))
+        StatusIconKind.Healthy => Color.FromArgb(16, 137, 62),
+        StatusIconKind.Error => Color.FromArgb(217, 48, 37),
+        StatusIconKind.Warning => Color.FromArgb(217, 119, 6),
+        StatusIconKind.Working => Color.FromArgb(0, 103, 192),
+        _ => Color.FromArgb(100, 116, 139)
+    };
+
+    public static Bitmap RenderStatusBitmap(StatusIconKind kind, int size = 64)
+    {
+        var bitmap = new Bitmap(size, size);
+        var s = size / 64f;
+        using var g = Graphics.FromImage(bitmap);
+        g.Clear(Color.Transparent);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        var bg = StatusIconColor(kind);
+        Rounded(g, new(2 * s, 2 * s, 60 * s, 60 * s), 15 * s, bg, Color.FromArgb(55, 255, 255, 255), Math.Max(1f, 1.5f * s));
+        using var pen = new Pen(Color.White, Math.Max(1.6f, 4f * s))
         {
-            g.Clear(Color.Transparent);
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            Rounded(g, new(2, 2, 60, 60), 14, Color.FromArgb(0, 103, 192), Color.Transparent);
-            using var pen = new Pen(Color.White, 3.6f) { LineJoin = LineJoin.Round, StartCap = LineCap.Round, EndCap = LineCap.Round };
-            Rounded(g, new(20, 12, 24, 40), 5, Color.Transparent, Color.White, 3.4f);
-            g.DrawLine(pen, 28, 45, 36, 45);
-            g.DrawLine(pen, 28, 22, 36, 22);
-            g.DrawLine(pen, 32, 22, 32, 34);
+            LineJoin = LineJoin.Round,
+            StartCap = LineCap.Round,
+            EndCap = LineCap.Round
+        };
+        Rounded(g, new(18 * s, 11 * s, 28 * s, 42 * s), 5.5f * s, Color.Transparent, Color.White, Math.Max(1.6f, 3.8f * s));
+        g.DrawLine(pen, 28 * s, 46 * s, 36 * s, 46 * s);
+
+        if (kind == StatusIconKind.Healthy)
+        {
+            g.DrawLines(pen, [
+                new PointF(25 * s, 29 * s),
+                new PointF(30.5f * s, 34.5f * s),
+                new PointF(39.5f * s, 23.5f * s)
+            ]);
         }
+        else if (kind == StatusIconKind.Error)
+        {
+            g.DrawLine(pen, 26 * s, 23 * s, 38 * s, 35 * s);
+            g.DrawLine(pen, 38 * s, 23 * s, 26 * s, 35 * s);
+        }
+        else if (kind == StatusIconKind.Warning)
+        {
+            g.DrawLine(pen, 32 * s, 21 * s, 32 * s, 31.5f * s);
+            using var dot = new SolidBrush(Color.White);
+            g.FillEllipse(dot, 29.5f * s, 35.5f * s, 5 * s, 5 * s);
+        }
+        else if (kind == StatusIconKind.Working)
+        {
+            g.DrawLine(pen, 27 * s, 22 * s, 37 * s, 22 * s);
+            g.DrawLine(pen, 32 * s, 22 * s, 32 * s, 35 * s);
+        }
+        return bitmap;
+    }
+
+    public static Icon CreateStatusIcon(StatusIconKind kind)
+    {
+        using var bitmap = RenderStatusBitmap(kind, 64);
         var handle = bitmap.GetHicon();
         try
         {
@@ -122,6 +167,8 @@ internal static class FluentUi
             DestroyIcon(handle);
         }
     }
+
+    public static Icon CreateAppIcon() => CreateStatusIcon(StatusIconKind.Working);
 
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

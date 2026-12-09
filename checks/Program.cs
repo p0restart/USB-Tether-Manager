@@ -129,6 +129,42 @@ internal static class Program
             "Bounded escalation from DHCP to exact-adapter restart to USB re-establishment");
         Require(escalation.Choose(missingAddress with { Adapter = adapter with { Dhcp = false } }, advanced, true)
             == RecoveryAction.Restart, "Static IPv4 configuration is not converted to DHCP");
+
+        // Diagnostic log line-limit rotation, max-file cap, age-based pruning, and Clear().
+        var logDir = Path.Combine(Path.GetTempPath(), "usb-tether-log-check-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var diagLog = new DiagnosticLog(logDir, maxFiles: 2, maxBytes: 1024 * 1024, maxLinesPerFile: 20, maxAge: TimeSpan.FromDays(7));
+            for (var i = 1; i <= 50; i++)
+                diagLog.WriteAt($"entry-{i}", now.AddSeconds(i));
+            var files = Directory.GetFiles(logDir, "diagnostic-*.log").Select(Path.GetFileName).OrderBy(x => x).ToArray();
+            Require(files.SequenceEqual(["diagnostic-0.log", "diagnostic-1.log"]),
+                "Diagnostic log rotates by line limit and caps file count");
+            Require(File.ReadAllLines(Path.Combine(logDir, "diagnostic-0.log")).Length <= 20,
+                "Active diagnostic log stays within per-file line limit");
+
+            var staleOld = Path.Combine(logDir, "diagnostic-1.log");
+            var stray = Path.Combine(logDir, "diagnostic-4.log");
+            File.WriteAllText(stray, "old");
+            File.SetLastWriteTimeUtc(staleOld, now.UtcDateTime.AddDays(-10));
+            diagLog.Prune(now);
+            Require(!File.Exists(staleOld) && !File.Exists(stray) && File.Exists(Path.Combine(logDir, "diagnostic-0.log")),
+                "Periodic log prune removes expired and out-of-range files");
+
+            diagLog.Clear();
+            Require(Directory.GetFiles(logDir, "diagnostic-*.log").Length == 0, "Diagnostic log Clear deletes local files");
+        }
+        finally { if (Directory.Exists(logDir)) Directory.Delete(logDir, true); }
+
+        // Status icon state classification.
+        var healthySnap = closed with { Phone = active, Adapter = adapter, Probe = new(true, 2, 4, true, ""), Fault = Fault.None };
+        var warnSnap = closed with { Fault = Fault.AdbUnavailable };
+        Require(MainForm.ClassifyIcon(healthySnap, false) == StatusIconKind.Healthy &&
+            MainForm.ClassifyIcon(closed, false) == StatusIconKind.Idle &&
+            MainForm.ClassifyIcon(warnSnap, false) == StatusIconKind.Warning &&
+            MainForm.ClassifyIcon(unknown, false) == StatusIconKind.Error &&
+            MainForm.ClassifyIcon(closed, true) == StatusIconKind.Working,
+            "Taskbar/tray status icon distinguishes healthy, idle, warning, error, and working");
     }
 
     private static async Task ReadLive(string path, string serial)
@@ -270,8 +306,11 @@ internal static class Program
         Require(auto.Parent!.ClientRectangle.Contains(auto.Bounds), "Automatic-recovery toggle fits at the display DPI");
         Require(!Descendants(form).OfType<Button>().Any(button => button.Text.Contains("展开") || button.Text.Contains("收起")),
             "No expand or collapse disclosure buttons remain on main window");
+        Require(Descendants(form).OfType<Button>().Any(button => button.Text == "清空日志"),
+            "Log header provides one-click clear button");
 
         form.Render(disconnected, DateTimeOffset.Now);
+        Require(form.CurrentIconKind == StatusIconKind.Idle, "Disconnected state switches taskbar/tray icon to Idle");
         var shareBtn = Descendants(form).OfType<Button>().Single(button => button.Text == "开启共享");
         Require(shareBtn.Enabled, "Inactive sharing presents a usable enable button");
         var ip = Descendants(form).OfType<Label>().Single(label => label.AccessibleName == "IPv4 / 网关");
@@ -299,12 +338,68 @@ internal static class Program
             Adapter = adapter with { Received = 6_450_000, Sent = 1_180_000 }
         };
         form.Render(connectedWithTraffic, DateTimeOffset.Now.AddSeconds(5));
-        log.Text = "20:15:10  USB 网卡已就绪（以太网 9）\n20:15:12  USB 公网及 DNS 探测通过（2/4 可达）\n20:15:17  后台监测正常，链路稳定";
+        Require(form.CurrentIconKind == StatusIconKind.Healthy, "Healthy state switches taskbar/tray icon to Healthy (green)");
+
+        // Put two realistic full-length diagnostic summaries in the log box and verify both fit without scrolling.
+        var fullRecord1 = "11:44:00  USB=USB\\VID_2717&PID_FF88\\173313D2；ADB=device；共享 svc=rndis / sys.usb.state=rndis,adb / Android 服务=True；网卡=Remote NDIS Compatible Device Up；IPv4=192.168.36.113；默认网关=192.168.36.226；网关 ICMP=响应；公网 TCP 223.5.5.5:443=通 / 119.29.29.29:53=通；DNS 正常；USB 公网及 DNS 探测通过；";
+        var fullRecord2 = "11:44:05  USB=USB\\VID_2717&PID_FF88\\173313D2；ADB=device；共享 svc=rndis / sys.usb.state=rndis,adb / Android 服务=True；网卡=Remote NDIS Compatible Device Up；IPv4=192.168.36.113；默认网关=192.168.36.226；网关 ICMP=响应；公网 TCP 223.5.5.5:443=通 / 119.29.29.29:53=通；DNS 正常；USB 公网及 DNS 探测通过；";
+        log.Text = fullRecord1 + "\n" + fullRecord2;
+        form.PerformLayout();
+        var endPos = log.GetPositionFromCharIndex(log.TextLength - 1);
+        Require(endPos.Y + log.Font.Height <= log.ClientSize.Height,
+            "Wide log card displays two complete consecutive diagnostic records without scrolling");
         Require(Descendants(form).OfType<Button>().Any(button => button.Text == "断开共享" && button.Enabled),
             "Established sharing presents a usable disconnect button");
         Require(ip.Visible && ip.Text.Contains("192.168.36.113"), "Connection details stay visible and show adapter address");
         Capture(form, "WinForms-联网正常.png");
 
+        // Verify error state icon switch and capture error state screenshot.
+        var faulted = connectedWithTraffic with
+        {
+            Probe = new(true, 0, 4, false, ""),
+            Fault = Fault.NoPublic,
+            Reason = "手机网关已响应，所有公网目标探测失败，原因未知"
+        };
+        form.Render(faulted, DateTimeOffset.Now.AddSeconds(10));
+        Require(form.CurrentIconKind == StatusIconKind.Error, "Network fault switches taskbar/tray icon to Error (red)");
+        Capture(form, "WinForms-连接异常.png");
+
+        // Verify UI log line cap (200 lines max).
+        log.Clear();
+        for (var i = 1; i <= 215; i++)
+            form.AppendLogLineForTest($"2026-12-10 00:25:{i % 60:00} +08:00  样本日志 #{i}");
+        var renderedLines = log.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        Require(renderedLines.Length == 200 && renderedLines[0].Contains("样本日志 #16") && renderedLines[^1].Contains("样本日志 #215"),
+            "UI log view trims oldest entries and keeps latest 200 lines");
+
+        // Render taskbar/tray status icon preview sheet for visual inspection.
+        using (var sheet = new Bitmap(520, 120))
+        using (var g = Graphics.FromImage(sheet))
+        {
+            g.Clear(Color.FromArgb(242, 245, 250));
+            var items = new[]
+            {
+                (StatusIconKind.Healthy, "联网正常(绿)"),
+                (StatusIconKind.Error, "连接异常(红)"),
+                (StatusIconKind.Warning, "等待授权(橙)"),
+                (StatusIconKind.Working, "切换中(蓝)"),
+                (StatusIconKind.Idle, "已关闭(灰)")
+            };
+            using var labelFont = new Font("Microsoft YaHei UI", 8.5f);
+            for (var i = 0; i < items.Length; i++)
+            {
+                var x = 16 + i * 100;
+                using var big = FluentUi.RenderStatusBitmap(items[i].Item1, 48);
+                using var small = FluentUi.RenderStatusBitmap(items[i].Item1, 20);
+                g.DrawImage(big, x + 12, 14);
+                g.DrawImage(small, x + 64, 42);
+                TextRenderer.DrawText(g, items[i].Item2, labelFont, new Rectangle(x, 76, 94, 28),
+                    FluentUi.Ink, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            }
+            sheet.Save(Path.Combine(output, "WinForms-状态图标.png"));
+        }
+
+        form.Render(connectedWithTraffic, DateTimeOffset.Now.AddSeconds(15));
         form.Size = form.MinimumSize;
         var share = Descendants(form).OfType<Button>().Single(button => button.Text == "断开共享");
         var diagnose = Descendants(form).OfType<Button>().Single(button => button.Text == "立即诊断");

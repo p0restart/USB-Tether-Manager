@@ -4,6 +4,7 @@ namespace UsbTetherManager;
 
 internal sealed partial class MainForm : Form
 {
+    private const int MaxUiLogLines = 200;
     private enum Work { Poll, Diagnose, Enable, Disable, Recover }
 
     private readonly DiagnosticLog log = new(Path.Combine(LocalData.Folder, "logs"));
@@ -12,7 +13,7 @@ internal sealed partial class MainForm : Form
     private readonly System.Windows.Forms.Timer timer = new();
     private readonly NotifyIcon tray;
     private readonly ToolStripMenuItem trayAuto = new();
-    private readonly Icon appIcon;
+    private readonly Dictionary<StatusIconKind, Icon> statusIcons = new();
     private readonly bool startInTray;
     private Settings settings = LocalData.ReadSettings();
     private Totals totals = LocalData.Load("totals.json", new Totals());
@@ -21,6 +22,7 @@ internal sealed partial class MainForm : Form
     private DateTimeOffset? outageSince;
     private DateTimeOffset? autoAppliedAt;
     private DateTimeOffset? lastSampleAt;
+    private DateTimeOffset lastPeriodicPrune = DateTimeOffset.Now;
     private string trackedSerial = "";
     private bool onceConnected;
     private bool updatingTarget;
@@ -28,21 +30,24 @@ internal sealed partial class MainForm : Form
     private Work? activeWork;
     private Task? pollTask;
     private CancellationTokenSource? pollCts;
+    private int uiLogLines;
     private bool exiting;
 
     internal bool IsPolling => pollTask != null;
     internal bool IsOperating => operating;
+    internal StatusIconKind CurrentIconKind => currentIconKind;
 
     public MainForm(bool startInTray)
     {
         this.startInTray = startInTray;
         DoubleBuffered = true;
-        appIcon = FluentUi.CreateAppIcon();
+        foreach (var kind in Enum.GetValues<StatusIconKind>())
+            statusIcons[kind] = FluentUi.CreateStatusIcon(kind);
         SuspendLayout();
         Text = $"USB Tether Manager {FluentUi.AppVersion}";
-        Icon = appIcon;
-        ClientSize = new(960, 774);
-        MinimumSize = new(760, 560);
+        Icon = statusIcons[StatusIconKind.Idle];
+        ClientSize = new(1140, 792);
+        MinimumSize = new(820, 560);
         StartPosition = FormStartPosition.CenterScreen;
         Font = new Font("Microsoft YaHei UI", 9.5f);
         BackColor = FluentUi.Canvas;
@@ -59,7 +64,7 @@ internal sealed partial class MainForm : Form
         trayMenu.Items.Add(trayAuto);
         trayMenu.Items.Add(new ToolStripSeparator());
         trayMenu.Items.Add("退出", null, (_, _) => Exit());
-        tray = new NotifyIcon { Text = "USB Tether Manager", Icon = appIcon, ContextMenuStrip = trayMenu, Visible = true };
+        tray = new NotifyIcon { Text = "USB Tether Manager · 等待连接", Icon = statusIcons[StatusIconKind.Idle], ContextMenuStrip = trayMenu, Visible = true };
         tray.DoubleClick += (_, _) => Reveal();
         log.Line += DisplayLog;
         target.SelectionChangeCommitted += (_, _) => SelectTarget();
@@ -120,6 +125,11 @@ internal sealed partial class MainForm : Form
             if (settings.TargetSerial.Length == 0 && current.Serial.Length > 0)
                 SaveSettings(settings with { TargetSerial = current.Serial });
             var now = DateTimeOffset.Now;
+            if (now - lastPeriodicPrune >= DiagnosticLog.PruneInterval)
+            {
+                lastPeriodicPrune = now;
+                log.Prune(now);
+            }
             var actionToRun = budget.Observe(current, settings with { AutoRecover = allowAutoRecover && settings.AutoRecover }, now);
             Track(current, now, Work.Poll);
             if (actionToRun != RecoveryAction.None && !token.IsCancellationRequested && !exiting)
@@ -431,8 +441,44 @@ internal sealed partial class MainForm : Form
         var reasonTone = state.Healthy ? FluentUi.Success :
             state.Fault is Fault.ShareOff or Fault.NoDevice ? FluentUi.Muted : FluentUi.Warning;
         Set("当前诊断", reasonText, reasonTone);
+        UpdateStatusIcon(state);
         RefreshAutoState();
         RefreshShare(state);
+    }
+
+    internal static StatusIconKind ClassifyIcon(Snapshot? state, bool isOperating)
+    {
+        if (isOperating)
+            return StatusIconKind.Working;
+        if (state == null)
+            return StatusIconKind.Idle;
+        if (state.Healthy)
+            return StatusIconKind.Healthy;
+        return state.Fault switch
+        {
+            Fault.ShareOff or Fault.NoDevice => StatusIconKind.Idle,
+            Fault.TargetRequired => StatusIconKind.Working,
+            Fault.AdbUnavailable or Fault.UsbUnknown => StatusIconKind.Warning,
+            _ => StatusIconKind.Error
+        };
+    }
+
+    private void UpdateStatusIcon(Snapshot? state)
+    {
+        var kind = ClassifyIcon(state, operating);
+        var label = operating ? "操作进行中" : state == null ? "等待连接" : ConnectionSummary(state).Text;
+        var tooltip = $"USB Tether Manager · {label}";
+        if (tooltip.Length > 63)
+            tooltip = tooltip[..63];
+        if (tray.Text != tooltip)
+            tray.Text = tooltip;
+        if (currentIconKind == kind)
+            return;
+        currentIconKind = kind;
+        var icon = statusIcons[kind];
+        Icon = icon;
+        tray.Icon = icon;
+        headerLogo.Invalidate();
     }
 
     private void Set(string label, string? value, Color? color = null)
@@ -483,6 +529,7 @@ internal sealed partial class MainForm : Form
 
         RefreshAutoState();
         RefreshShare(latest);
+        UpdateStatusIcon(latest);
     }
 
     private void RefreshAutoState()
@@ -583,6 +630,8 @@ internal sealed partial class MainForm : Form
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { log.Write($"统计写入失败：{ex.Message}"); }
     }
 
+    internal void AppendLogLineForTest(string line) => DisplayLog(line);
+
     private void DisplayLog(string line)
     {
         if (!IsHandleCreated || IsDisposed)
@@ -593,14 +642,53 @@ internal sealed partial class MainForm : Form
             catch (InvalidOperationException) { }
             return;
         }
-        if (logView.TextLength > 100_000)
+        var display = FormatUiLogLine(line);
+        if (logView.TextLength == 0)
+            uiLogLines = 0;
+        else
+            logView.AppendText(Environment.NewLine);
+        logView.AppendText(display);
+        uiLogLines++;
+        if (uiLogLines > MaxUiLogLines)
         {
-            logView.Select(0, 30_000);
-            logView.SelectedText = "";
+            var excess = uiLogLines - MaxUiLogLines;
+            var text = logView.Text;
+            var cut = 0;
+            for (var i = 0; i < excess && cut >= 0; i++)
+            {
+                var next = text.IndexOf('\n', cut);
+                cut = next < 0 ? -1 : next + 1;
+            }
+            if (cut > 0)
+            {
+                logView.ReadOnly = false;
+                logView.Select(0, cut);
+                logView.SelectedText = "";
+                logView.ReadOnly = true;
+                uiLogLines = MaxUiLogLines;
+            }
         }
-        logView.AppendText(line + Environment.NewLine);
         logView.SelectionStart = logView.TextLength;
         logView.ScrollToCaret();
+    }
+
+    private static string FormatUiLogLine(string line)
+    {
+        // Compact "2026-12-10 00:25:12 +08:00  ..." to "00:25:12  ..." in the UI panel while keeping full timestamps on disk.
+        if (line.Length >= 28 && line[4] == '-' && line[7] == '-' && line[10] == ' ' && line[13] == ':' && line[16] == ':' && line[26] == ' ')
+            return line.Substring(11, 8) + "  " + line[28..];
+        return line;
+    }
+
+    private void ClearLogs()
+    {
+        if (MessageBox.Show(this, "清空当前日志显示并删除本地历史诊断日志文件？", "清空日志",
+            MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+            return;
+        log.Clear();
+        logView.Clear();
+        uiLogLines = 0;
+        log.Write("用户已手动清空诊断日志");
     }
 
     private void OpenLogFolder()
@@ -666,7 +754,9 @@ internal sealed partial class MainForm : Form
             timer.Dispose();
             tray?.ContextMenuStrip?.Dispose();
             tray?.Dispose();
-            appIcon.Dispose();
+            foreach (var icon in statusIcons.Values)
+                icon.Dispose();
+            statusIcons.Clear();
             lifetime.Dispose();
             tooltips.Dispose();
         }
